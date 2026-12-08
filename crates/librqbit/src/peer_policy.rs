@@ -429,7 +429,10 @@ impl UploadGate {
         if self.queued.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let mut g = self.pending.lock();
+        self.release_locked(&mut self.pending.lock(), key)
+    }
+
+    fn release_locked(&self, g: &mut GateBlocks, key: BlockKey) -> bool {
         let Some(b) = g.blocks.get_mut(&key) else {
             return false;
         };
@@ -460,14 +463,12 @@ impl UploadGate {
         if self.queued.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let cancelled = match self.pending.lock().blocks.get(&key) {
-            Some(b) => b.cancelled > 0,
-            None => return false,
-        };
-        if cancelled {
-            self.release(key);
+        let mut g = self.pending.lock();
+        match g.blocks.get(&key) {
+            Some(b) if b.cancelled > 0 => self.release_locked(&mut g, key),
+            Some(_) => true,
+            None => false,
         }
-        !cancelled
     }
 
     /// For the writer, right before it reads the block from disk: takes the request out of the
@@ -867,6 +868,33 @@ mod tests {
         assert!(g.keep(&chunk));
         assert!(g.should_upload(&chunk));
         assert!(!g.should_upload(&chunk));
+    }
+
+    #[test]
+    fn scheduler_and_writer_serve_one_duplicate_after_one_cancel() {
+        let lengths = lengths();
+        let chunk = lengths
+            .chunk_info_from_received_data(lengths.validate_piece_index(0).unwrap(), 0, 16384)
+            .unwrap();
+        let key = block_key(&chunk);
+        let g = unchoked();
+        assert!(g.register(key, CAP));
+        assert!(g.register(key, CAP));
+        assert!(g.cancel(key));
+
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                start.wait();
+                g.should_upload(&chunk)
+            });
+            start.wait();
+            let kept = g.keep(&chunk);
+            let first = writer.join().unwrap();
+            let second = kept && g.should_upload(&chunk);
+            assert_ne!(first, second, "exactly one request must be served");
+        });
+        assert_eq!(g.queued.load(Ordering::Relaxed), 0);
     }
 
     #[test]
