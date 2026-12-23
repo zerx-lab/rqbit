@@ -1495,7 +1495,11 @@ impl Session {
                 _ = tokio::time::sleep_until(paused_until.unwrap_or_else(tokio::time::Instant::now)), if paused_until.is_some() => {
                     accept_paused_until = None;
                 },
-                Some(Ok((live, checked, permits))) = futs.next(), if !futs.is_empty() => {
+                // A refutable pattern would not do here: a failed check would not match, and
+                // select! would stop polling the other pending checks until the next connection.
+                Some(checked) = futs.next(), if !futs.is_empty() => {
+                    // Failures are already logged.
+                    let Ok((live, checked, permits)) = checked else { continue };
                     let (addr, kind) = (checked.addr, checked.kind);
                     if let Err(e) = live.add_incoming_peer(checked, permits) {
                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
