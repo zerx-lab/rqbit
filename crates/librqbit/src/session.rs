@@ -3198,6 +3198,7 @@ impl Session {
             self.client_name_and_version.clone(),
             self.outgoing_admit(),
             self.stats.peer_slots.clone(),
+            self.peer_backoff,
         )
         .await
         {

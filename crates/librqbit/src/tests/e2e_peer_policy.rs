@@ -2092,6 +2092,69 @@ async fn test_refused_peer_is_not_dialed_to_read_magnet_metadata() -> anyhow::Re
     .await
 }
 
+// The only peer of a magnet link may fail once: it has to be tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failed_peer_is_retried_to_read_magnet_metadata() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let seed_addr = seed.addr.context("the seeder listens")?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let peer = listener.local_addr()?;
+        tokio::spawn(async move {
+            // Hangs up on the first connection, then stands in for the seeder.
+            drop(listener.accept().await?);
+            let (mut client, _) = listener.accept().await?;
+            let mut seeder = TcpStream::connect(seed_addr).await?;
+            tokio::io::copy_bidirectional(&mut client, &mut seeder).await
+        });
+
+        let dir = TempDir::with_prefix("rqbit_magnet_retry")?;
+        let session = Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                connect: Some(ConnectionOptions::default()),
+                ipv4_only: true,
+                disable_local_service_discovery: true,
+                mse_mode: MseMode::Disabled,
+                peer_backoff: Some(PeerBackoffConfig {
+                    min_delay: Duration::from_millis(100),
+                    factor: 2.0,
+                    max_delay: Duration::from_secs(1),
+                    total_delay: Some(Duration::from_secs(10)),
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let added = timeout(
+            Duration::from_secs(10),
+            session.add_torrent(
+                AddTorrent::from_url(format!(
+                    "magnet:?xt=urn:btih:{}",
+                    seed.info_hash.as_string()
+                )),
+                Some(AddTorrentOptions {
+                    initial_peers: Some(vec![peer]),
+                    list_only: true,
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await
+        .context("the metadata was never read")??;
+        match added {
+            crate::AddTorrentResponse::ListOnly(listed) => {
+                assert_eq!(listed.info_hash, seed.info_hash)
+            }
+            _ => bail!("expected a listing"),
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_admitted_peer_is_dialed_to_read_magnet_metadata() -> anyhow::Result<()> {
     run(async {

@@ -72,6 +72,16 @@ impl MetadataHashes {
     }
 }
 
+/// The peer sent a complete info dictionary that is of no use: asking it again will not help.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BadMetadata {
+    #[error("info checksum invalid")]
+    Checksum,
+    #[error("error deserializing the info dictionary: {0}")]
+    Deserialize(bencode::DeserializeError),
+}
+
+/// Fails with [`BadMetadata`] if the peer is not worth asking again.
 pub(crate) async fn read_metainfo_from_peer(
     addr: SocketAddr,
     peer_id: Id20,
@@ -81,9 +91,8 @@ pub(crate) async fn read_metainfo_from_peer(
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
 ) -> anyhow::Result<TorrentAndInfoBytes> {
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
-        Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
-    >();
+    let (result_tx, result_rx) =
+        tokio::sync::oneshot::channel::<Result<TorrentAndInfoBytes, BadMetadata>>();
     let (writer_tx, writer_rx) = tokio::sync::mpsc::unbounded_channel::<WriterRequest>();
     let handler = Handler {
         addr,
@@ -111,6 +120,8 @@ pub(crate) async fn read_metainfo_from_peer(
     let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
 
     tokio::select! {
+        // A result wins over the end of the connection it came from.
+        biased;
         result = result_reader => Ok(result??),
         whatever = connection_runner => match whatever {
             Ok(_) => anyhow::bail!("connection runner completed first"),
@@ -153,11 +164,8 @@ impl HandlerLocked {
             CHUNK_SIZE as usize
         }
     }
-    fn record_piece(
-        &mut self,
-        d: &UtMetadataData<ByteBuf>,
-        hashes: &MetadataHashes,
-    ) -> anyhow::Result<bool> {
+    /// Whether the info dictionary is complete.
+    fn record_piece(&mut self, d: &UtMetadataData<ByteBuf>) -> anyhow::Result<bool> {
         let piece = d.piece();
         if piece as usize >= self.total_pieces {
             anyhow::bail!("wrong index");
@@ -178,16 +186,7 @@ impl HandlerLocked {
         d.copy_to_slice(&mut self.buffer[offset..offset + d.len()]);
         self.received_pieces[piece as usize] = true;
 
-        if self.received_pieces.iter().all(|p| *p) {
-            // A forged info dictionary costs the peer its connection, and it is not asked
-            // again.
-            if !hashes.matches(&self.buffer) {
-                anyhow::bail!("info checksum invalid");
-            }
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(self.received_pieces.iter().all(|p| *p))
     }
 }
 
@@ -197,11 +196,8 @@ struct Handler {
     addr: SocketAddr,
     hashes: MetadataHashes,
     writer_tx: UnboundedSender<WriterRequest>,
-    result_tx: Mutex<
-        Option<
-            tokio::sync::oneshot::Sender<Result<TorrentAndInfoBytes, bencode::DeserializeError>>,
-        >,
-    >,
+    result_tx:
+        Mutex<Option<tokio::sync::oneshot::Sender<Result<TorrentAndInfoBytes, BadMetadata>>>>,
     locked: RwLock<Option<HandlerLocked>>,
     client_name_and_version: String,
 }
@@ -238,19 +234,23 @@ impl PeerConnectionHandler for Handler {
                 .write()
                 .as_mut()
                 .unwrap()
-                .record_piece(&utdata, &self.hashes)?;
+                .record_piece(&utdata)?;
             if piece_ready {
                 let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
-                let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
-                    .map(|i| {
-                        use clone_to_owned::CloneToOwned;
-                        i.clone_to_owned(Some(&buf))
-                    })
-                    .map_err(|e| {
-                        trace!("error deserializing TorrentMetaV1Info: {e:#}");
-                        e.into_kind()
-                    })
-                    .map(|i| (i, ByteBufOwned(buf)));
+                let info = if self.hashes.matches(&buf) {
+                    from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
+                        .map(|i| {
+                            use clone_to_owned::CloneToOwned;
+                            i.clone_to_owned(Some(&buf))
+                        })
+                        .map_err(|e| {
+                            trace!("error deserializing TorrentMetaV1Info: {e:#}");
+                            BadMetadata::Deserialize(e.into_kind())
+                        })
+                        .map(|i| (i, ByteBufOwned(buf)))
+                } else {
+                    Err(BadMetadata::Checksum)
+                };
 
                 self.result_tx
                     .lock()

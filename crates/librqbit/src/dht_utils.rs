@@ -8,12 +8,17 @@ use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     connection_limit::ConnectionLimit,
-    peer_connection::PeerConnectionOptions,
-    peer_info_reader::{self, MetadataHashes},
+    peer_connection::{PeerBackoffConfig, PeerConnectionOptions},
+    peer_info_reader::{self, BadMetadata, MetadataHashes},
     spawn_utils::BlockingSpawner,
     stream_connect::StreamConnector,
+    torrent_state::live::peer::stats::atomic::backoff,
 };
 use librqbit_core::hash_id::Id20;
+
+/// How many peers that already failed may be tried at once, so that they never keep the addresses
+/// that were not tried yet waiting.
+const MAX_CONCURRENT_RETRIES: usize = 32;
 
 /// Decides whether an address may be dialed at all.
 pub(crate) type AdmitFn = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
@@ -33,6 +38,10 @@ pub enum ReadMetainfoResult<Rx> {
     },
 }
 
+/// Reads the info dictionary from the first peer that has it.
+///
+/// A peer that fails is tried again after a growing delay, like those of a live torrent: the only
+/// seeder of a torrent may well be unreachable for a moment.
 #[allow(clippy::too_many_arguments)]
 pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
     peer_id: Id20,
@@ -46,22 +55,25 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     admit: Option<AdmitFn>,
     // The session-wide cap on peer connections: metadata connections count against it too.
     session_slots: Arc<ConnectionLimit>,
+    peer_backoff: Option<PeerBackoffConfig>,
 ) -> ReadMetainfoResult<A> {
     let mut seen = HashSet::<SocketAddr>::new();
     let mut addrs = addrs_stream;
 
     let semaphore = tokio::sync::Semaphore::new(128);
+    let retries = tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES);
 
-    let read_info_guarded = |addr| {
+    let read_info_once = |addr, is_retry: bool| {
         let semaphore = &semaphore;
+        let retries = &retries;
         let connector = connector.clone();
         let client_name_and_version = client_name_and_version.clone();
-        let admit = admit.clone();
         let session_slots = session_slots.clone();
         async move {
-            if admit.as_ref().is_some_and(|admit| !admit(addr)) {
-                anyhow::bail!("{addr} is refused by the peer policy");
-            }
+            let _retry = match is_retry {
+                true => Some(retries.acquire().await?),
+                false => None,
+            };
             // Ours first, then the session's, like the peer adder of a live torrent.
             let token = semaphore.acquire().await?;
             let session_permit = session_slots.acquire().await?;
@@ -82,6 +94,34 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
             drop(session_permit);
             drop(token);
             ret
+        }
+    };
+
+    let read_info_guarded = |addr| {
+        let read_info_once = &read_info_once;
+        let admit = &admit;
+        async move {
+            let mut delays = backoff(peer_backoff.as_ref());
+            let mut is_retry = false;
+            loop {
+                if admit.as_ref().is_some_and(|admit| !admit(addr)) {
+                    anyhow::bail!("{addr} is refused by the peer policy");
+                }
+                let error = match read_info_once(addr, is_retry).await {
+                    Ok(found) => return Ok(found),
+                    Err(error) => error,
+                };
+                if error.is::<BadMetadata>() {
+                    return Err(error);
+                }
+                // No connection slot is held while waiting.
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                debug!(?delay, "will retry: {error:#}");
+                tokio::time::sleep(delay).await;
+                is_retry = true;
+            }
         }
     };
 
@@ -167,6 +207,7 @@ mod tests {
             crate::client_name_and_version().to_owned(),
             None,
             ConnectionLimit::new(None),
+            None,
         )
         .await
         {

@@ -182,6 +182,12 @@ async fn test_v2_magnet_forged_info_dict_is_rejected() -> anyhow::Result<()> {
             client_dir.path(),
             SessionSetup {
                 plaintext: true,
+                peer_backoff: Some(crate::PeerBackoffConfig {
+                    min_delay: Duration::from_millis(100),
+                    factor: 1.0,
+                    max_delay: Duration::from_millis(100),
+                    total_delay: Some(Duration::from_secs(10)),
+                }),
                 ..Default::default()
             },
         )
@@ -217,6 +223,12 @@ async fn test_v2_magnet_forged_info_dict_is_rejected() -> anyhow::Result<()> {
             .expect_closed(Duration::from_secs(10))
             .await
             .context("the peer with the forged info dictionary was not dropped")?;
+        ensure!(
+            tokio::time::timeout(Duration::from_secs(1), forger_listener.accept())
+                .await
+                .is_err(),
+            "the peer with the forged info dictionary was asked again"
+        );
 
         open_tx.send(true)?;
         let handle = adding.await??;

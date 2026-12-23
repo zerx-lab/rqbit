@@ -57,6 +57,7 @@ pub(super) struct SessionSetup {
     /// No MSE on outgoing connections, so that a wire-level fake peer can read
     /// the handshake.
     pub(super) plaintext: bool,
+    pub(super) peer_backoff: Option<crate::PeerBackoffConfig>,
 }
 
 pub(super) async fn new_session(dir: &Path, setup: SessionSetup) -> anyhow::Result<Arc<Session>> {
@@ -83,6 +84,7 @@ pub(super) async fn new_session(dir: &Path, setup: SessionSetup) -> anyhow::Resu
             },
             ipv4_only: true,
             disable_local_service_discovery: true,
+            peer_backoff: setup.peer_backoff,
             ..Default::default()
         },
     )

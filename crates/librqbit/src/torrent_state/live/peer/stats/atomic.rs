@@ -49,7 +49,8 @@ impl PeerCountersAtomic {
     }
 }
 
-fn backoff(cfg: Option<&crate::PeerBackoffConfig>) -> ExponentialBackoff {
+/// The delays between the attempts to reach a peer that keeps failing.
+pub(crate) fn backoff(cfg: Option<&crate::PeerBackoffConfig>) -> ExponentialBackoff {
     let mut builder = match cfg {
         None => ExponentialBuilder::new()
             .with_min_delay(Duration::from_secs(10))
